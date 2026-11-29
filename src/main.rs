@@ -605,10 +605,13 @@ pub struct App {
 impl App {
     #[cfg(feature = "wayland")]
     fn dropdown_toggle(&mut self) -> Task<Message> {
-        if self.dropdown_state.is_visible() {
-            self.dropdown_hide()
-        } else {
-            self.dropdown_show()
+        match self.dropdown_state.toggle() {
+            dropdown::Toggle::Show => self.dropdown_show(),
+            dropdown::Toggle::Hide => self.dropdown_hide(),
+            dropdown::Toggle::Ignore => {
+                log::debug!("dropdown: toggle ignored while measuring");
+                Task::none()
+            }
         }
     }
 
@@ -617,6 +620,7 @@ impl App {
         let Some(probe) = self.dropdown_state.begin_show(&self.config.dropdown) else {
             return Task::none();
         };
+        log::debug!("dropdown: measuring with probe surface {:?}", probe.id);
         let no_blur = surface::action::LiveSettings {
             blur: Some(false),
             ..Default::default()
@@ -632,12 +636,23 @@ impl App {
 
     #[cfg(feature = "wayland")]
     fn dropdown_surface_opened(&mut self, id: window::Id, size: iced::Size) -> Task<Message> {
-        let Some(settings) = self
+        let settings = match self
             .dropdown_state
-            .finish_show(id, size, &self.config.dropdown)
-        else {
-            return Task::none();
+            .surface_opened(id, size, &self.config.dropdown)
+        {
+            dropdown::Opened::Ignore => return Task::none(),
+            dropdown::Opened::Stray => {
+                log::debug!("dropdown: destroying stray surface {id:?}");
+                return cosmic::task::message(cosmic::Action::Surface(
+                    surface::action::destroy_layer_shell(id),
+                ));
+            }
+            dropdown::Opened::Finish(settings) => settings,
         };
+        log::debug!(
+            "dropdown: measured {size:?} on probe {id:?}, showing surface {:?}",
+            settings.id
+        );
         self.core.set_main_window_id(Some(settings.id));
         Task::batch([
             cosmic::task::message(cosmic::Action::Surface(
@@ -653,6 +668,7 @@ impl App {
         let Some(id) = self.dropdown_state.hide() else {
             return Task::none();
         };
+        log::debug!("dropdown: hiding surface {id:?}");
         self.core.set_main_window_id(None);
         cosmic::task::message(cosmic::Action::Surface(
             surface::action::destroy_layer_shell(id),
@@ -3376,6 +3392,7 @@ impl Application for App {
             }
             #[cfg(feature = "wayland")]
             Message::DropdownDbus(dropdown::Signal::Toggle) => {
+                log::debug!("dropdown: toggle requested");
                 return self.dropdown_toggle();
             }
             #[cfg(feature = "wayland")]
@@ -3405,6 +3422,7 @@ impl Application for App {
             #[cfg(feature = "wayland")]
             Message::DropdownFocusTimeout(generation) => {
                 if self.dropdown_state.focus_timed_out(generation) {
+                    log::debug!("dropdown: focus lost, hiding");
                     return self.dropdown_hide();
                 }
             }
@@ -3510,6 +3528,7 @@ impl Application for App {
         }
         match &self.dialog_opt {
             Some(dialog) => dialog.view(window_id),
+            None if self.dropdown => widget::space::horizontal().into(),
             None => widget::text("Unknown window ID").into(),
         }
     }

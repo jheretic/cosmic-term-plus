@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::any::TypeId;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -149,6 +150,18 @@ pub enum ConfigChange<M> {
     Recreate,
 }
 
+pub enum Toggle {
+    Show,
+    Hide,
+    Ignore,
+}
+
+pub enum Opened {
+    Ignore,
+    Finish(SctkLayerSurfaceSettings),
+    Stray,
+}
+
 pub enum OutputChange {
     None,
     ShowPending,
@@ -163,6 +176,7 @@ pub struct Dropdown {
     output_names: Vec<String>,
     focus_generation: u64,
     refocusing: bool,
+    unopened: HashSet<window::Id>,
 }
 
 impl Dropdown {
@@ -214,6 +228,14 @@ impl Dropdown {
         self.surface_id().is_some()
     }
 
+    pub fn toggle(&self) -> Toggle {
+        match self.state {
+            State::Shown { .. } => Toggle::Hide,
+            State::Measuring { .. } => Toggle::Ignore,
+            State::Pending | State::Hidden => Toggle::Show,
+        }
+    }
+
     pub fn is_measuring(&self, id: window::Id) -> bool {
         matches!(self.state, State::Measuring { id: measuring, .. } if measuring == id)
     }
@@ -241,30 +263,35 @@ impl Dropdown {
         let output = self.find_output(config.output.as_deref());
         let settings = probe_settings(config, id, output.clone());
         self.state = State::Measuring { id, output };
+        self.unopened.insert(id);
         Some(settings)
     }
 
-    pub fn finish_show(
+    pub fn surface_opened(
         &mut self,
-        probe: window::Id,
+        id: window::Id,
         available: Size,
         config: &DropdownConfig,
-    ) -> Option<SctkLayerSurfaceSettings> {
-        let State::Measuring { id, output } = &self.state else {
-            return None;
-        };
-        if *id != probe {
-            return None;
+    ) -> Opened {
+        if !self.unopened.remove(&id) {
+            return Opened::Ignore;
         }
-        let id = window::Id::unique();
-        let output = output.clone();
-        let settings = shown_settings(config, id, output.clone(), available);
-        self.state = State::Shown {
-            id,
-            output,
-            available,
-        };
-        Some(settings)
+        match &self.state {
+            State::Measuring { id: probe, output } if *probe == id => {
+                let shown = window::Id::unique();
+                let output = output.clone();
+                let settings = shown_settings(config, shown, output.clone(), available);
+                self.state = State::Shown {
+                    id: shown,
+                    output,
+                    available,
+                };
+                self.unopened.insert(shown);
+                Opened::Finish(settings)
+            }
+            State::Shown { id: shown, .. } if *shown == id => Opened::Ignore,
+            _ => Opened::Stray,
+        }
     }
 
     pub fn hide(&mut self) -> Option<window::Id> {
@@ -519,11 +546,12 @@ mod tests {
     fn shown(config: &DropdownConfig) -> (Dropdown, window::Id) {
         let mut dropdown = Dropdown::default();
         let probe = dropdown.begin_show(config).unwrap().id;
-        let id = dropdown
-            .finish_show(probe, Size::new(800.0, 600.0), config)
-            .unwrap()
-            .id;
-        (dropdown, id)
+        let Opened::Finish(settings) =
+            dropdown.surface_opened(probe, Size::new(800.0, 600.0), config)
+        else {
+            panic!("probe did not finish showing");
+        };
+        (dropdown, settings.id)
     }
 
     #[test]
@@ -596,23 +624,83 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Signal::Toggle)));
     }
 
+    const SIZE: Size = Size::new(800.0, 600.0);
+
     #[test]
-    fn finish_show_replaces_the_probe() {
+    fn opened_probe_is_replaced_by_shown_surface() {
         let config = DropdownConfig::default();
         let mut dropdown = Dropdown::default();
         let probe = dropdown.begin_show(&config).unwrap().id;
         assert!(dropdown.is_measuring(probe));
-        assert!(
-            dropdown
-                .finish_show(window::Id::unique(), Size::new(800.0, 600.0), &config)
-                .is_none()
-        );
-        let shown = dropdown
-            .finish_show(probe, Size::new(800.0, 600.0), &config)
-            .unwrap();
+        assert!(matches!(
+            dropdown.surface_opened(window::Id::unique(), SIZE, &config),
+            Opened::Ignore
+        ));
+        let Opened::Finish(shown) = dropdown.surface_opened(probe, SIZE, &config) else {
+            panic!("probe did not finish showing");
+        };
         assert_ne!(shown.id, probe);
         assert!(!dropdown.is_measuring(probe));
+        assert!(matches!(
+            dropdown.surface_opened(shown.id, SIZE, &config),
+            Opened::Ignore
+        ));
         assert_eq!(dropdown.hide(), Some(shown.id));
+    }
+
+    #[test]
+    fn toggle_is_ignored_while_measuring() {
+        let config = DropdownConfig::default();
+        let mut dropdown = Dropdown::default();
+        assert!(matches!(dropdown.toggle(), Toggle::Show));
+        dropdown.begin_show(&config).unwrap();
+        assert!(matches!(dropdown.toggle(), Toggle::Ignore));
+        let (dropdown, _) = shown(&config);
+        assert!(matches!(dropdown.toggle(), Toggle::Hide));
+    }
+
+    #[test]
+    fn probe_opening_after_hide_is_stray() {
+        let config = DropdownConfig::default();
+        let mut dropdown = Dropdown::default();
+        let probe = dropdown.begin_show(&config).unwrap().id;
+        dropdown.hide();
+        assert!(matches!(
+            dropdown.surface_opened(probe, SIZE, &config),
+            Opened::Stray
+        ));
+        assert!(matches!(
+            dropdown.surface_opened(probe, SIZE, &config),
+            Opened::Ignore
+        ));
+    }
+
+    #[test]
+    fn shown_surface_opening_after_hide_is_stray() {
+        let config = DropdownConfig::default();
+        let (mut dropdown, shown) = shown(&config);
+        dropdown.hide();
+        assert!(matches!(
+            dropdown.surface_opened(shown, SIZE, &config),
+            Opened::Stray
+        ));
+    }
+
+    #[test]
+    fn stale_probe_is_stray_after_reshow() {
+        let config = DropdownConfig::default();
+        let mut dropdown = Dropdown::default();
+        let stale = dropdown.begin_show(&config).unwrap().id;
+        dropdown.hide();
+        let probe = dropdown.begin_show(&config).unwrap().id;
+        assert!(matches!(
+            dropdown.surface_opened(stale, SIZE, &config),
+            Opened::Stray
+        ));
+        assert!(matches!(
+            dropdown.surface_opened(probe, SIZE, &config),
+            Opened::Finish(_)
+        ));
     }
 
     #[test]
