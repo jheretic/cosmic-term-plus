@@ -254,9 +254,43 @@ fn dropdown_layer_surface(
     settings: iced::platform_specific::runtime::wayland::layer_surface::SctkLayerSurfaceSettings,
     live: surface::action::LiveSettings,
 ) -> Task<Message> {
+    let id = settings.id;
     let surface =
         surface::action::app_layer_shell::<App>(move |_| live, move |_| settings.clone(), None);
-    cosmic::task::message(cosmic::Action::Surface(surface))
+    Task::batch([
+        cosmic::task::message(cosmic::Action::Surface(surface)),
+        cosmic::task::future(async move {
+            tokio::time::sleep(dropdown::OPEN_TIMEOUT).await;
+            Message::DropdownOpenTimeout(id)
+        }),
+    ])
+}
+
+#[cfg(feature = "wayland")]
+fn dropdown_probe_surface(
+    settings: iced::platform_specific::runtime::wayland::layer_surface::SctkLayerSurfaceSettings,
+) -> Task<Message> {
+    dropdown_layer_surface(
+        settings,
+        surface::action::LiveSettings {
+            blur: Some(false),
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(feature = "wayland")]
+fn dropdown_shown_surface(
+    settings: iced::platform_specific::runtime::wayland::layer_surface::SctkLayerSurfaceSettings,
+) -> Task<Message> {
+    dropdown_layer_surface(settings, surface::action::LiveSettings::default())
+}
+
+#[cfg(feature = "wayland")]
+fn dropdown_destroy_surface(id: window::Id) -> Task<Message> {
+    cosmic::task::message(cosmic::Action::Surface(
+        surface::action::destroy_layer_shell(id),
+    ))
 }
 
 fn print_help() {
@@ -492,6 +526,8 @@ pub enum Message {
     ),
     #[cfg(feature = "wayland")]
     DropdownSurfaceOpened(window::Id, iced::Size),
+    #[cfg(feature = "wayland")]
+    DropdownOpenTimeout(window::Id),
     Surface(surface::Action<Message>),
     SelectAll(Option<segmented_button::Entity>),
     ShowAdvancedFontSettings(bool),
@@ -617,15 +653,20 @@ impl App {
 
     #[cfg(feature = "wayland")]
     fn dropdown_show(&mut self) -> Task<Message> {
-        let Some(probe) = self.dropdown_state.begin_show(&self.config.dropdown) else {
+        let Some(show) = self.dropdown_state.begin_show(&self.config.dropdown) else {
             return Task::none();
         };
-        log::debug!("dropdown: measuring with probe surface {:?}", probe.id);
-        let no_blur = surface::action::LiveSettings {
-            blur: Some(false),
-            ..Default::default()
-        };
-        let mut tasks = vec![dropdown_layer_surface(probe, no_blur)];
+        let mut tasks = vec![match show {
+            dropdown::Show::Measure(probe) => {
+                log::debug!("dropdown: measuring with probe surface {:?}", probe.id);
+                dropdown_probe_surface(probe)
+            }
+            dropdown::Show::Direct(settings) => {
+                log::debug!("dropdown: showing surface {:?} at cached size", settings.id);
+                self.core.set_main_window_id(Some(settings.id));
+                Task::batch([dropdown_shown_surface(settings), self.update_title(None)])
+            }
+        }];
 
         let has_tabs = self
             .pane_model
@@ -646,9 +687,7 @@ impl App {
             dropdown::Opened::Ignore => return Task::none(),
             dropdown::Opened::Stray => {
                 log::debug!("dropdown: destroying stray surface {id:?}");
-                return cosmic::task::message(cosmic::Action::Surface(
-                    surface::action::destroy_layer_shell(id),
-                ));
+                return dropdown_destroy_surface(id);
             }
             dropdown::Opened::Finish(settings) => settings,
         };
@@ -658,12 +697,42 @@ impl App {
         );
         self.core.set_main_window_id(Some(settings.id));
         Task::batch([
-            cosmic::task::message(cosmic::Action::Surface(
-                surface::action::destroy_layer_shell(id),
-            )),
-            dropdown_layer_surface(settings, surface::action::LiveSettings::default()),
+            dropdown_destroy_surface(id),
+            dropdown_shown_surface(settings),
             self.update_title(None),
         ])
+    }
+
+    #[cfg(feature = "wayland")]
+    fn dropdown_open_timed_out(&mut self, id: window::Id) -> Task<Message> {
+        match self
+            .dropdown_state
+            .open_timed_out(id, &self.config.dropdown)
+        {
+            dropdown::OpenTimeout::Ignore => Task::none(),
+            dropdown::OpenTimeout::Recreate {
+                stale,
+                settings,
+                measuring,
+            } => {
+                log::warn!(
+                    "dropdown: surface {stale:?} never opened, retrying with {:?}",
+                    settings.id
+                );
+                let create = if measuring {
+                    dropdown_probe_surface(settings)
+                } else {
+                    self.core.set_main_window_id(Some(settings.id));
+                    dropdown_shown_surface(settings)
+                };
+                Task::batch([dropdown_destroy_surface(stale), create])
+            }
+            dropdown::OpenTimeout::GiveUp { stale } => {
+                log::warn!("dropdown: surface {stale:?} never opened, giving up until next toggle");
+                self.core.set_main_window_id(None);
+                dropdown_destroy_surface(stale)
+            }
+        }
     }
 
     #[cfg(feature = "wayland")]
@@ -673,9 +742,7 @@ impl App {
         };
         log::debug!("dropdown: hiding surface {id:?}");
         self.core.set_main_window_id(None);
-        cosmic::task::message(cosmic::Action::Surface(
-            surface::action::destroy_layer_shell(id),
-        ))
+        dropdown_destroy_surface(id)
     }
 
     #[cfg(not(feature = "wayland"))]
@@ -3598,6 +3665,10 @@ impl Application for App {
             #[cfg(feature = "wayland")]
             Message::DropdownSurfaceOpened(id, size) => {
                 return self.dropdown_surface_opened(id, size);
+            }
+            #[cfg(feature = "wayland")]
+            Message::DropdownOpenTimeout(id) => {
+                return self.dropdown_open_timed_out(id);
             }
             Message::ReorderTab(
                 pane,
