@@ -23,6 +23,7 @@ pub const DBUS_NAME: &str = "com.system76.CosmicTerm.Dropdown";
 pub const DBUS_PATH: &str = "/com/system76/CosmicTerm/Dropdown";
 pub const DBUS_INTERFACE: &str = "com.system76.CosmicTerm.Dropdown";
 const NAMESPACE: &str = "cosmic-term-dropdown";
+const ANCHOR_NAMESPACE: &str = "cosmic-term-dropdown-anchor";
 pub const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(150);
 pub const REFOCUS_TIMEOUT: Duration = Duration::from_millis(250);
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -205,9 +206,29 @@ pub struct Dropdown {
     refocusing: bool,
     unopened: HashSet<window::Id>,
     measured: Option<Measured>,
+    anchor: Option<window::Id>,
 }
 
 impl Dropdown {
+    pub fn create_anchor(&mut self) -> SctkLayerSurfaceSettings {
+        let id = window::Id::unique();
+        self.anchor = Some(id);
+        anchor_settings(id)
+    }
+
+    pub fn anchor_closed(&mut self, id: window::Id) -> bool {
+        if self.anchor == Some(id) {
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn draws_nothing(&self, id: window::Id) -> bool {
+        self.anchor == Some(id) || self.is_measuring(id)
+    }
+
     pub fn begin_refocus<M: Send + 'static>(&mut self, config: &DropdownConfig) -> Option<Task<M>> {
         match self.state {
             State::Shown { id, .. } if config.focus == DropdownFocus::OnDemand => {
@@ -575,6 +596,22 @@ fn base_settings(
     }
 }
 
+fn anchor_settings(id: window::Id) -> SctkLayerSurfaceSettings {
+    SctkLayerSurfaceSettings {
+        id,
+        layer: Layer::Background,
+        keyboard_interactivity: KeyboardInteractivity::None,
+        input_zone: Some(Vec::new()),
+        anchor: Anchor::TOP | Anchor::LEFT,
+        output: IcedOutput::Active,
+        namespace: ANCHOR_NAMESPACE.to_string(),
+        size: Some((Some(1), Some(1))),
+        exclusive_zone: 0,
+        size_limits: Limits::NONE.min_width(1.0).min_height(1.0),
+        ..Default::default()
+    }
+}
+
 fn probe_settings(
     config: &DropdownConfig,
     id: window::Id,
@@ -623,6 +660,42 @@ fn resize<M: Send + 'static>(config: &DropdownConfig, id: window::Id, available:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchor_is_tiny_and_takes_no_input() {
+        let mut dropdown = Dropdown::default();
+        let s = dropdown.create_anchor();
+        assert_eq!(s.layer, Layer::Background);
+        assert_eq!(s.size, Some((Some(1), Some(1))));
+        assert_eq!(s.keyboard_interactivity, KeyboardInteractivity::None);
+        assert_eq!(s.input_zone, Some(Vec::new()));
+        assert!(dropdown.draws_nothing(s.id));
+    }
+
+    #[test]
+    fn anchor_is_never_treated_as_a_dropdown_surface() {
+        let config = DropdownConfig::default();
+        let mut dropdown = Dropdown::default();
+        let anchor = dropdown.create_anchor().id;
+        assert!(matches!(
+            dropdown.surface_opened(anchor, SIZE, &config),
+            Opened::Ignore
+        ));
+        assert!(matches!(
+            dropdown.open_timed_out(anchor, &config),
+            OpenTimeout::Ignore
+        ));
+    }
+
+    #[test]
+    fn only_the_current_anchor_closing_is_reported() {
+        let mut dropdown = Dropdown::default();
+        let anchor = dropdown.create_anchor().id;
+        assert!(!dropdown.anchor_closed(window::Id::unique()));
+        assert!(dropdown.anchor_closed(anchor));
+        assert!(!dropdown.anchor_closed(anchor));
+        assert!(!dropdown.draws_nothing(anchor));
+    }
 
     #[test]
     fn probe_fills_the_output_without_taking_input() {
