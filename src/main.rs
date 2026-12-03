@@ -528,6 +528,8 @@ pub enum Message {
     DropdownSurfaceOpened(window::Id, iced::Size),
     #[cfg(feature = "wayland")]
     DropdownOpenTimeout(window::Id),
+    #[cfg(feature = "wayland")]
+    DropdownLayerClosed(window::Id),
     Surface(surface::Action<Message>),
     SelectAll(Option<segmented_button::Entity>),
     ShowAdvancedFontSettings(bool),
@@ -701,6 +703,21 @@ impl App {
             dropdown_shown_surface(settings),
             self.update_title(None),
         ])
+    }
+
+    #[cfg(feature = "wayland")]
+    fn dropdown_create_anchor(&mut self) -> Task<Message> {
+        let settings = self.dropdown_state.create_anchor();
+        log::debug!("dropdown: creating anchor surface {:?}", settings.id);
+        let surface = surface::action::app_layer_shell::<App>(
+            |_| surface::action::LiveSettings {
+                blur: Some(false),
+                ..Default::default()
+            },
+            move |_| settings.clone(),
+            None,
+        );
+        cosmic::task::message(cosmic::Action::Surface(surface))
     }
 
     #[cfg(feature = "wayland")]
@@ -2252,7 +2269,12 @@ impl Application for App {
         };
 
         app.set_curr_font_weights_and_stretches();
-        let command = Task::batch([app.update_config(), app.update_title(None)]);
+        let mut tasks = vec![app.update_config(), app.update_title(None)];
+        #[cfg(feature = "wayland")]
+        if app.dropdown {
+            tasks.insert(0, app.dropdown_create_anchor());
+        }
+        let command = Task::batch(tasks);
 
         (app, command)
     }
@@ -3670,6 +3692,13 @@ impl Application for App {
             Message::DropdownOpenTimeout(id) => {
                 return self.dropdown_open_timed_out(id);
             }
+            #[cfg(feature = "wayland")]
+            Message::DropdownLayerClosed(id) => {
+                if self.dropdown_state.anchor_closed(id) {
+                    log::debug!("dropdown: anchor surface {id:?} closed, recreating");
+                    return self.dropdown_create_anchor();
+                }
+            }
             Message::ReorderTab(
                 pane,
                 ReorderEvent {
@@ -3773,7 +3802,7 @@ impl Application for App {
 
     fn view_window(&self, window_id: window::Id) -> Element<'_, Message> {
         #[cfg(feature = "wayland")]
-        if self.dropdown_state.is_measuring(window_id) {
+        if self.dropdown_state.draws_nothing(window_id) {
             return widget::space::horizontal().into();
         }
         match &self.dialog_opt {
@@ -4065,6 +4094,9 @@ impl Application for App {
                 Event::PlatformSpecific(event::PlatformSpecific::Wayland(
                     event::wayland::Event::Layer(event::wayland::LayerEvent::Unfocused, _, id),
                 )) => Some(Message::DropdownFocusLost(id)),
+                Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    event::wayland::Event::Layer(event::wayland::LayerEvent::Done, _, id),
+                )) => Some(Message::DropdownLayerClosed(id)),
                 Event::PlatformSpecific(event::PlatformSpecific::Wayland(
                     event::wayland::Event::Layer(event::wayland::LayerEvent::Focused, ..)
                     | event::wayland::Event::Popup(event::wayland::PopupEvent::Focused, ..),
