@@ -24,8 +24,8 @@ pub const DBUS_PATH: &str = "/com/system76/CosmicTerm/Dropdown";
 pub const DBUS_INTERFACE: &str = "com.system76.CosmicTerm.Dropdown";
 const NAMESPACE: &str = "cosmic-term-dropdown";
 const ANCHOR_NAMESPACE: &str = "cosmic-term-dropdown-anchor";
-pub const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(150);
-pub const REFOCUS_TIMEOUT: Duration = Duration::from_millis(250);
+pub const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(300);
+pub const REFOCUS_TIMEOUT: Duration = Duration::from_secs(1);
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_OPEN_ATTEMPTS: u8 = 2;
 
@@ -137,15 +137,16 @@ enum State {
     Pending,
     Hidden,
     Measuring {
-        id: window::Id,
+        candidates: Vec<window::Id>,
         output: Option<WlOutput>,
-        attempt: u8,
+        exhausted: bool,
     },
     Shown {
         id: window::Id,
+        candidates: Vec<window::Id>,
         output: Option<WlOutput>,
         available: Size,
-        attempt: u8,
+        focused: bool,
     },
 }
 
@@ -174,19 +175,23 @@ pub enum Show {
 
 pub enum OpenTimeout {
     Ignore,
-    Recreate {
-        stale: window::Id,
+    Retry {
         settings: SctkLayerSurfaceSettings,
         measuring: bool,
     },
-    GiveUp {
-        stale: window::Id,
-    },
+    GiveUp,
 }
 
 pub enum Opened {
     Ignore,
-    Finish(SctkLayerSurfaceSettings),
+    Measured {
+        shown: SctkLayerSurfaceSettings,
+        discard: Vec<window::Id>,
+    },
+    Ready {
+        id: window::Id,
+        discard: Vec<window::Id>,
+    },
     Stray,
 }
 
@@ -257,11 +262,28 @@ impl Dropdown {
 
     pub fn focus_lost(&mut self, id: window::Id, config: &DropdownConfig) -> Option<u64> {
         match self.state {
-            State::Shown { id: shown, .. } if shown == id && config.hide_on_focus_loss => {
+            State::Shown {
+                id: shown,
+                focused: true,
+                ..
+            } if shown == id && config.hide_on_focus_loss => {
                 self.focus_generation += 1;
                 Some(self.focus_generation)
             }
             _ => None,
+        }
+    }
+
+    pub fn layer_focused(&mut self, id: window::Id) -> bool {
+        self.focus_gained();
+        match &mut self.state {
+            State::Shown {
+                id: shown, focused, ..
+            } if *shown == id => {
+                *focused = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -279,19 +301,23 @@ impl Dropdown {
 
     pub fn toggle(&self) -> Toggle {
         match self.state {
-            State::Shown { .. } => Toggle::Hide,
+            State::Shown { .. }
+            | State::Measuring {
+                exhausted: true, ..
+            } => Toggle::Hide,
             State::Measuring { .. } => Toggle::Ignore,
             State::Pending | State::Hidden => Toggle::Show,
         }
     }
 
     pub fn is_measuring(&self, id: window::Id) -> bool {
-        matches!(self.state, State::Measuring { id: measuring, .. } if measuring == id)
+        matches!(&self.state, State::Measuring { candidates, .. } if candidates.contains(&id))
     }
 
     fn surface_id(&self) -> Option<window::Id> {
-        match self.state {
-            State::Measuring { id, .. } | State::Shown { id, .. } => Some(id),
+        match &self.state {
+            State::Measuring { candidates, .. } => candidates.first().copied(),
+            State::Shown { id, .. } => Some(*id),
             State::Pending | State::Hidden => None,
         }
     }
@@ -320,8 +346,8 @@ impl Dropdown {
         }
         let output = self.find_output(config.output.as_deref());
         let show = match self.cached_available(output.as_ref()) {
-            Some(available) => Show::Direct(self.show_surface(config, output, available, 1)),
-            None => Show::Measure(self.measure(config, output, 1)),
+            Some(available) => Show::Direct(self.show_surface(config, output, available)),
+            None => Show::Measure(self.measure(config, output)),
         };
         Some(show)
     }
@@ -330,14 +356,13 @@ impl Dropdown {
         &mut self,
         config: &DropdownConfig,
         output: Option<WlOutput>,
-        attempt: u8,
     ) -> SctkLayerSurfaceSettings {
         let id = window::Id::unique();
         let settings = probe_settings(config, id, output.clone());
         self.state = State::Measuring {
-            id,
+            candidates: vec![id],
             output,
-            attempt,
+            exhausted: false,
         };
         self.unopened.insert(id);
         settings
@@ -348,51 +373,57 @@ impl Dropdown {
         config: &DropdownConfig,
         output: Option<WlOutput>,
         available: Size,
-        attempt: u8,
     ) -> SctkLayerSurfaceSettings {
         let id = window::Id::unique();
         let settings = shown_settings(config, id, output.clone(), available);
         self.state = State::Shown {
             id,
+            candidates: vec![id],
             output,
             available,
-            attempt,
+            focused: false,
         };
         self.unopened.insert(id);
         settings
     }
 
     pub fn open_timed_out(&mut self, id: window::Id, config: &DropdownConfig) -> OpenTimeout {
-        let (output, available, attempt) = match &self.state {
-            State::Measuring {
-                id: current,
-                output,
-                attempt,
-            } if *current == id => (output.clone(), None, *attempt),
-            State::Shown {
-                id: current,
-                output,
-                available,
-                attempt,
-            } if *current == id => (output.clone(), Some(*available), *attempt),
-            _ => return OpenTimeout::Ignore,
-        };
-        if !self.unopened.remove(&id) {
+        if !self.unopened.contains(&id) {
             return OpenTimeout::Ignore;
         }
-        if attempt >= MAX_OPEN_ATTEMPTS {
-            self.hide();
-            return OpenTimeout::GiveUp { stale: id };
-        }
-        let (settings, measuring) = match available {
-            Some(available) => (
-                self.show_surface(config, output, available, attempt + 1),
-                false,
-            ),
-            None => (self.measure(config, output, attempt + 1), true),
+        let new_id = window::Id::unique();
+        let (settings, measuring) = match &mut self.state {
+            State::Measuring {
+                candidates,
+                output,
+                exhausted,
+            } if candidates.last() == Some(&id) => {
+                if candidates.len() >= usize::from(MAX_OPEN_ATTEMPTS) {
+                    *exhausted = true;
+                    return OpenTimeout::GiveUp;
+                }
+                candidates.push(new_id);
+                (probe_settings(config, new_id, output.clone()), true)
+            }
+            State::Shown {
+                candidates,
+                output,
+                available,
+                ..
+            } if candidates.last() == Some(&id) => {
+                if candidates.len() >= usize::from(MAX_OPEN_ATTEMPTS) {
+                    return OpenTimeout::GiveUp;
+                }
+                candidates.push(new_id);
+                (
+                    shown_settings(config, new_id, output.clone(), *available),
+                    false,
+                )
+            }
+            _ => return OpenTimeout::Ignore,
         };
-        OpenTimeout::Recreate {
-            stale: id,
+        self.unopened.insert(new_id);
+        OpenTimeout::Retry {
             settings,
             measuring,
         }
@@ -407,28 +438,52 @@ impl Dropdown {
         if !self.unopened.remove(&id) {
             return Opened::Ignore;
         }
-        match &self.state {
+        match &mut self.state {
             State::Measuring {
-                id: probe, output, ..
-            } if *probe == id => {
+                candidates, output, ..
+            } if candidates.contains(&id) => {
+                let discard = std::mem::take(candidates);
                 let output = output.clone();
                 self.measured = Some(Measured {
                     output: output.clone(),
                     available,
                 });
-                Opened::Finish(self.show_surface(config, output, available, 1))
+                Opened::Measured {
+                    shown: self.show_surface(config, output, available),
+                    discard,
+                }
             }
-            State::Shown { id: shown, .. } if *shown == id => Opened::Ignore,
+            State::Shown {
+                id: main,
+                candidates,
+                ..
+            } if candidates.contains(&id) => {
+                let discard = std::mem::take(candidates)
+                    .into_iter()
+                    .filter(|candidate| *candidate != id)
+                    .collect();
+                *main = id;
+                Opened::Ready { id, discard }
+            }
             _ => Opened::Stray,
         }
     }
 
-    pub fn hide(&mut self) -> Option<window::Id> {
-        let id = self.surface_id();
-        self.state = State::Hidden;
+    pub fn hide(&mut self) -> Vec<window::Id> {
+        let surfaces = match std::mem::replace(&mut self.state, State::Hidden) {
+            State::Measuring { candidates, .. } => candidates,
+            State::Shown { id, candidates, .. } => {
+                let mut surfaces = candidates;
+                if !surfaces.contains(&id) {
+                    surfaces.push(id);
+                }
+                surfaces
+            }
+            State::Pending | State::Hidden => Vec::new(),
+        };
         self.refocusing = false;
         self.focus_gained();
-        id
+        surfaces
     }
 
     pub fn config_changed<M: Send + 'static>(
@@ -749,7 +804,7 @@ mod tests {
         assert!(matches!(dropdown.toggle(), Toggle::Hide));
         assert!(matches!(
             dropdown.surface_opened(id, SIZE, &config),
-            Opened::Ignore
+            Opened::Ready { id: ready, ref discard } if ready == id && discard.is_empty()
         ));
     }
 
@@ -763,29 +818,60 @@ mod tests {
     }
 
     #[test]
-    fn probe_timeout_retries_then_gives_up() {
+    fn slow_probe_keeps_waiting_alongside_retry() {
         let config = DropdownConfig::default();
         let mut dropdown = Dropdown::default();
         let first = probe_id(dropdown.begin_show(&config));
-        let OpenTimeout::Recreate {
-            stale,
+        let OpenTimeout::Retry {
             settings,
             measuring: true,
         } = dropdown.open_timed_out(first, &config)
         else {
             panic!("expected a measuring retry");
         };
-        assert_eq!(stale, first);
-        assert!(dropdown.is_measuring(settings.id));
+        let second = settings.id;
+        assert!(dropdown.is_measuring(first));
+        assert!(dropdown.is_measuring(second));
         assert!(matches!(
-            dropdown.open_timed_out(settings.id, &config),
-            OpenTimeout::GiveUp { stale } if stale == settings.id
+            dropdown.open_timed_out(second, &config),
+            OpenTimeout::GiveUp
         ));
-        assert!(matches!(dropdown.toggle(), Toggle::Show));
+        assert!(matches!(dropdown.toggle(), Toggle::Hide));
+        let Opened::Measured { discard, .. } = dropdown.surface_opened(first, SIZE, &config) else {
+            panic!("slow probe should still finish measuring");
+        };
+        assert_eq!(discard, vec![first, second]);
+        assert!(matches!(
+            dropdown.surface_opened(second, SIZE, &config),
+            Opened::Stray
+        ));
+    }
+
+    #[test]
+    fn only_the_newest_candidate_triggers_a_retry() {
+        let config = DropdownConfig::default();
+        let mut dropdown = Dropdown::default();
+        let first = probe_id(dropdown.begin_show(&config));
+        assert!(matches!(
+            dropdown.open_timed_out(first, &config),
+            OpenTimeout::Retry { .. }
+        ));
         assert!(matches!(
             dropdown.open_timed_out(first, &config),
             OpenTimeout::Ignore
         ));
+    }
+
+    #[test]
+    fn hide_destroys_every_candidate() {
+        let config = DropdownConfig::default();
+        let mut dropdown = Dropdown::default();
+        let first = probe_id(dropdown.begin_show(&config));
+        let OpenTimeout::Retry { settings, .. } = dropdown.open_timed_out(first, &config) else {
+            panic!("expected a retry");
+        };
+        assert_eq!(dropdown.hide(), vec![first, settings.id]);
+        assert!(dropdown.hide().is_empty());
     }
 
     #[test]
@@ -802,29 +888,38 @@ mod tests {
     }
 
     #[test]
-    fn direct_show_timeout_retries_directly() {
+    fn faster_shown_retry_wins_and_discards_the_slow_one() {
         let config = DropdownConfig::default();
         let (mut dropdown, _) = shown(&config);
         dropdown.hide();
-        let id = direct_id(dropdown.begin_show(&config));
+        let slow = direct_id(dropdown.begin_show(&config));
+        let OpenTimeout::Retry {
+            settings,
+            measuring: false,
+        } = dropdown.open_timed_out(slow, &config)
+        else {
+            panic!("expected a direct retry");
+        };
         assert!(matches!(
-            dropdown.open_timed_out(id, &config),
-            OpenTimeout::Recreate {
-                measuring: false,
-                ..
-            }
+            dropdown.surface_opened(settings.id, SIZE, &config),
+            Opened::Ready { id, ref discard } if id == settings.id && *discard == vec![slow]
         ));
+        assert!(matches!(
+            dropdown.surface_opened(slow, SIZE, &config),
+            Opened::Stray
+        ));
+        assert_eq!(dropdown.hide(), vec![settings.id]);
     }
 
     fn shown(config: &DropdownConfig) -> (Dropdown, window::Id) {
         let mut dropdown = Dropdown::default();
         let probe = probe_id(dropdown.begin_show(config));
-        let Opened::Finish(settings) =
+        let Opened::Measured { shown, .. } =
             dropdown.surface_opened(probe, Size::new(800.0, 600.0), config)
         else {
             panic!("probe did not finish showing");
         };
-        (dropdown, settings.id)
+        (dropdown, shown.id)
     }
 
     #[test]
@@ -841,6 +936,7 @@ mod tests {
             ..Default::default()
         };
         let (mut dropdown, id) = shown(&config);
+        assert!(dropdown.layer_focused(id));
         assert_eq!(dropdown.focus_lost(window::Id::unique(), &config), None);
 
         let generation = dropdown.focus_lost(id, &config).unwrap();
@@ -852,6 +948,20 @@ mod tests {
         let generation = dropdown.focus_lost(id, &config).unwrap();
         dropdown.hide();
         assert!(!dropdown.focus_timed_out(generation));
+    }
+
+    #[test]
+    fn focus_loss_before_first_focus_is_ignored() {
+        let config = DropdownConfig {
+            hide_on_focus_loss: true,
+            ..Default::default()
+        };
+        let (mut dropdown, id) = shown(&config);
+        assert_eq!(dropdown.focus_lost(id, &config), None);
+        assert!(!dropdown.layer_focused(window::Id::unique()));
+        assert_eq!(dropdown.focus_lost(id, &config), None);
+        assert!(dropdown.layer_focused(id));
+        assert!(dropdown.focus_lost(id, &config).is_some());
     }
 
     #[test]
@@ -909,16 +1019,18 @@ mod tests {
             dropdown.surface_opened(window::Id::unique(), SIZE, &config),
             Opened::Ignore
         ));
-        let Opened::Finish(shown) = dropdown.surface_opened(probe, SIZE, &config) else {
+        let Opened::Measured { shown, discard } = dropdown.surface_opened(probe, SIZE, &config)
+        else {
             panic!("probe did not finish showing");
         };
+        assert_eq!(discard, vec![probe]);
         assert_ne!(shown.id, probe);
         assert!(!dropdown.is_measuring(probe));
         assert!(matches!(
             dropdown.surface_opened(shown.id, SIZE, &config),
-            Opened::Ignore
+            Opened::Ready { .. }
         ));
-        assert_eq!(dropdown.hide(), Some(shown.id));
+        assert_eq!(dropdown.hide(), vec![shown.id]);
     }
 
     #[test]
@@ -972,7 +1084,7 @@ mod tests {
         ));
         assert!(matches!(
             dropdown.surface_opened(probe, SIZE, &config),
-            Opened::Finish(_)
+            Opened::Measured { .. }
         ));
     }
 

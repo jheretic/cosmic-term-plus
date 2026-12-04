@@ -516,6 +516,8 @@ pub enum Message {
     #[cfg(feature = "wayland")]
     DropdownFocusGained,
     #[cfg(feature = "wayland")]
+    DropdownLayerFocused(window::Id),
+    #[cfg(feature = "wayland")]
     DropdownRefocusTimeout,
     #[cfg(feature = "wayland")]
     DropdownFocusTimeout(u64),
@@ -682,27 +684,38 @@ impl App {
 
     #[cfg(feature = "wayland")]
     fn dropdown_surface_opened(&mut self, id: window::Id, size: iced::Size) -> Task<Message> {
-        let settings = match self
+        match self
             .dropdown_state
             .surface_opened(id, size, &self.config.dropdown)
         {
-            dropdown::Opened::Ignore => return Task::none(),
+            dropdown::Opened::Ignore => Task::none(),
             dropdown::Opened::Stray => {
                 log::debug!("dropdown: destroying stray surface {id:?}");
-                return dropdown_destroy_surface(id);
+                dropdown_destroy_surface(id)
             }
-            dropdown::Opened::Finish(settings) => settings,
-        };
-        log::debug!(
-            "dropdown: measured {size:?} on probe {id:?}, showing surface {:?}",
-            settings.id
-        );
-        self.core.set_main_window_id(Some(settings.id));
-        Task::batch([
-            dropdown_destroy_surface(id),
-            dropdown_shown_surface(settings),
-            self.update_title(None),
-        ])
+            dropdown::Opened::Measured { shown, discard } => {
+                log::debug!(
+                    "dropdown: measured {size:?} on probe {id:?}, showing surface {:?}",
+                    shown.id
+                );
+                self.core.set_main_window_id(Some(shown.id));
+                let mut tasks: Vec<_> = discard.into_iter().map(dropdown_destroy_surface).collect();
+                tasks.push(dropdown_shown_surface(shown));
+                tasks.push(self.update_title(None));
+                Task::batch(tasks)
+            }
+            dropdown::Opened::Ready { id, discard } => {
+                log::debug!("dropdown: surface {id:?} opened");
+                self.core.set_main_window_id(Some(id));
+                let mut tasks: Vec<_> = discard
+                    .into_iter()
+                    .inspect(|stale| log::debug!("dropdown: discarding slower surface {stale:?}"))
+                    .map(dropdown_destroy_surface)
+                    .collect();
+                tasks.push(self.update_title(None));
+                Task::batch(tasks)
+            }
+        }
     }
 
     #[cfg(feature = "wayland")]
@@ -727,39 +740,36 @@ impl App {
             .open_timed_out(id, &self.config.dropdown)
         {
             dropdown::OpenTimeout::Ignore => Task::none(),
-            dropdown::OpenTimeout::Recreate {
-                stale,
+            dropdown::OpenTimeout::Retry {
                 settings,
                 measuring,
             } => {
                 log::warn!(
-                    "dropdown: surface {stale:?} never opened, retrying with {:?}",
+                    "dropdown: surface {id:?} slow to open, adding {:?} alongside it",
                     settings.id
                 );
-                let create = if measuring {
+                if measuring {
                     dropdown_probe_surface(settings)
                 } else {
-                    self.core.set_main_window_id(Some(settings.id));
                     dropdown_shown_surface(settings)
-                };
-                Task::batch([dropdown_destroy_surface(stale), create])
+                }
             }
-            dropdown::OpenTimeout::GiveUp { stale } => {
-                log::warn!("dropdown: surface {stale:?} never opened, giving up until next toggle");
-                self.core.set_main_window_id(None);
-                dropdown_destroy_surface(stale)
+            dropdown::OpenTimeout::GiveUp => {
+                log::warn!("dropdown: surface {id:?} slow to open, no more retries; still waiting");
+                Task::none()
             }
         }
     }
 
     #[cfg(feature = "wayland")]
     fn dropdown_hide(&mut self) -> Task<Message> {
-        let Some(id) = self.dropdown_state.hide() else {
+        let surfaces = self.dropdown_state.hide();
+        if surfaces.is_empty() {
             return Task::none();
-        };
-        log::debug!("dropdown: hiding surface {id:?}");
+        }
+        log::debug!("dropdown: hiding surfaces {surfaces:?}");
         self.core.set_main_window_id(None);
-        dropdown_destroy_surface(id)
+        Task::batch(surfaces.into_iter().map(dropdown_destroy_surface))
     }
 
     #[cfg(not(feature = "wayland"))]
@@ -3667,7 +3677,12 @@ impl Application for App {
             #[cfg(feature = "wayland")]
             Message::DropdownFocusGained => {
                 self.dropdown_state.focus_gained();
-                return self.dropdown_end_refocus();
+            }
+            #[cfg(feature = "wayland")]
+            Message::DropdownLayerFocused(id) => {
+                if self.dropdown_state.layer_focused(id) {
+                    return self.dropdown_end_refocus();
+                }
             }
             #[cfg(feature = "wayland")]
             Message::DropdownRefocusTimeout => {
@@ -4098,8 +4113,10 @@ impl Application for App {
                     event::wayland::Event::Layer(event::wayland::LayerEvent::Done, _, id),
                 )) => Some(Message::DropdownLayerClosed(id)),
                 Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                    event::wayland::Event::Layer(event::wayland::LayerEvent::Focused, ..)
-                    | event::wayland::Event::Popup(event::wayland::PopupEvent::Focused, ..),
+                    event::wayland::Event::Layer(event::wayland::LayerEvent::Focused, _, id),
+                )) => Some(Message::DropdownLayerFocused(id)),
+                Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    event::wayland::Event::Popup(event::wayland::PopupEvent::Focused, ..),
                 ))
                 | Event::Window(window::Event::Focused) => Some(Message::DropdownFocusGained),
                 _ => None,
